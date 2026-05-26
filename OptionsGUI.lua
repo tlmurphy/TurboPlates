@@ -1196,11 +1196,71 @@ local function CreateSlider(parent, var, label, minVal, maxVal, x, y, isFloat, c
     return frame
 end
 
--- Color Swatch
-local function CreateColorSwatch(parent, var, label, x, y, callback)
+-- Shared hex color input (lazy-init, parented to ColorPickerFrame so it moves with it)
+local hexInputBox = nil
+local hexUpdating = false
+
+local function RGBToHex(r, g, b)
+    return string.format("%02X%02X%02X",
+        math.floor(r * 255 + 0.5),
+        math.floor(g * 255 + 0.5),
+        math.floor(b * 255 + 0.5))
+end
+
+local function EnsureHexBox()
+    if hexInputBox then return end
+
+    local container = CreateFrame("Frame", nil, ColorPickerFrame, "BackdropTemplate")
+    container:SetSize(108, 26)
+    container:SetPoint("TOP", ColorPickerFrame, "BOTTOM", 0, -4)
+    CreateBD(container, 0.85)
+    container.__border:SetColor(0.5, 0.5, 0.5, 0.9)
+    container:Hide()
+
+    local hashFS = container:CreateFontString(nil, "OVERLAY")
+    SetGUIFont(hashFS, 11, "")
+    hashFS:SetText("#")
+    hashFS:SetTextColor(0.6, 0.6, 0.6)
+    hashFS:SetPoint("LEFT", 6, 0)
+
+    hexInputBox = CreateFrame("EditBox", nil, container)
+    hexInputBox:SetSize(74, 22)
+    hexInputBox:SetPoint("LEFT", 20, 0)
+    hexInputBox:SetAutoFocus(false)
+    hexInputBox:SetMaxLetters(6)
+    SetGUIFont(hexInputBox, 11, "")
+    hexInputBox:SetTextInsets(3, 3, 0, 0)
+
+    hexInputBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    hexInputBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    hexInputBox:SetScript("OnTextChanged", function(self, userInput)
+        if not userInput or hexUpdating then return end
+        local text = self:GetText():upper()
+        if #text == 6 and text:match("^[0-9A-F]+$") then
+            local r = tonumber(text:sub(1,2), 16) / 255
+            local g = tonumber(text:sub(3,4), 16) / 255
+            local b = tonumber(text:sub(5,6), 16) / 255
+            hexUpdating = true
+            ColorPickerFrame:SetColorRGB(r, g, b)
+            if ColorPickerFrame.func then ColorPickerFrame.func() end
+            hexUpdating = false
+        end
+    end)
+
+    -- Hide the hex box whenever the color picker closes (OK or Cancel)
+    ColorPickerFrame:HookScript("OnHide", function()
+        container:Hide()
+    end)
+
+    hexInputBox.__container = container
+end
+
+-- Core color swatch implementation. getColor() must return a valid {r,g,b} table.
+-- label/x/y may be nil (caller sets position manually when nil).
+local function CreateColorSwatchGeneric(parent, label, x, y, getColor, setColor, onUpdate)
     local swatch = CreateFrame("Button", nil, parent, "BackdropTemplate")
     swatch:SetSize(18, 18)
-    swatch:SetPoint("TOPLEFT", x, y)
+    if x and y then swatch:SetPoint("TOPLEFT", x, y) end
     CreateBD(swatch, 1)
 
     local tex = swatch:CreateTexture(nil, "OVERLAY")
@@ -1214,14 +1274,12 @@ local function CreateColorSwatch(parent, var, label, x, y, callback)
     end
 
     local function RefreshColor()
-        local c = TurboPlatesDB[var]
-        if not c or not c.r then c = ns.defaults[var] or {r=1,g=1,b=1} end
+        local c = getColor()
         tex:SetVertexColor(c.r, c.g, c.b)
     end
 
     swatch:SetScript("OnClick", function()
-        local c = TurboPlatesDB[var]
-        if not c or not c.r then c = ns.defaults[var] or {r=1,g=1,b=1} end
+        local c = getColor()
         local prevR, prevG, prevB = c.r, c.g, c.b
 
         ColorPickerFrame.func = nil
@@ -1230,25 +1288,50 @@ local function CreateColorSwatch(parent, var, label, x, y, callback)
         ColorPickerFrame:SetColorRGB(prevR, prevG, prevB)
         ColorPickerFrame.previousValues = {r = prevR, g = prevG, b = prevB}
 
-        local currentVar = var
+        EnsureHexBox()
+        hexUpdating = true
+        hexInputBox:SetText(RGBToHex(prevR, prevG, prevB))
+        hexUpdating = false
+        hexInputBox.__container:Show()
+
         ColorPickerFrame.func = function()
             local r, g, b = ColorPickerFrame:GetColorRGB()
-            TurboPlatesDB[currentVar] = {r = r, g = g, b = b}
+            setColor({r = r, g = g, b = b})
             tex:SetVertexColor(r, g, b)
-            UpdateAll()
-            if callback then callback() end
+            if not hexUpdating then
+                hexUpdating = true
+                hexInputBox:SetText(RGBToHex(r, g, b))
+                hexUpdating = false
+            end
+            if onUpdate then onUpdate() end
         end
         ColorPickerFrame.cancelFunc = function()
-            TurboPlatesDB[currentVar] = {r = prevR, g = prevG, b = prevB}
+            setColor({r = prevR, g = prevG, b = prevB})
             tex:SetVertexColor(prevR, prevG, prevB)
-            UpdateAll()
-            if callback then callback() end
+            if not hexUpdating then
+                hexUpdating = true
+                hexInputBox:SetText(RGBToHex(prevR, prevG, prevB))
+                hexUpdating = false
+            end
+            if onUpdate then onUpdate() end
         end
         ColorPickerFrame:Show()
     end)
     swatch:SetScript("OnShow", RefreshColor)
     RefreshColor()
     return swatch
+end
+
+local function CreateColorSwatch(parent, var, label, x, y, callback)
+    return CreateColorSwatchGeneric(parent, label, x, y,
+        function()
+            local c = TurboPlatesDB[var]
+            if not c or not c.r then c = ns.defaults[var] or {r=1,g=1,b=1} end
+            return c
+        end,
+        function(c) TurboPlatesDB[var] = c end,
+        function() UpdateAll(); if callback then callback() end end
+    )
 end
 
 -- Scrollable dropdown for long lists (textures/fonts)
@@ -3236,106 +3319,10 @@ function ns:ToggleGUI()
     CreateColorSwatch(p4, "targetingMeColor", L.TargetingMeColor, 150, y - 300)
     CreateColorSwatch(p4, "mouseoverGlowColor", L.MouseoverGlowColor, 280, y - 300)
 
-    -- Aura Border colors section (note: uses auras table, needs special handling)
+    -- Aura Border colors section
     CreateFS(p4, 12, L.AuraColors or "Aura Border Colors:", "system", "TOPLEFT", 20, y - 340)
-
-    -- Debuff border color swatch (reads/writes from TurboPlatesDB.auras.debuffBorderColor)
-    local debuffBorderSwatch = CreateFrame("Button", nil, p4, "BackdropTemplate")
-    debuffBorderSwatch:SetSize(18, 18)
-    debuffBorderSwatch:SetPoint("TOPLEFT", 20, y - 365)
-    CreateBD(debuffBorderSwatch, 1)
-    local debuffTex = debuffBorderSwatch:CreateTexture(nil, "OVERLAY")
-    debuffTex:SetPoint("TOPLEFT", 0, 0)
-    debuffTex:SetPoint("BOTTOMRIGHT", 0, 0)
-    debuffTex:SetTexture(bdTex)
-    debuffBorderSwatch.tex = debuffTex
-    debuffBorderSwatch.label = CreateFS(debuffBorderSwatch, 12, L.DebuffBorderColor or "Debuff Border", nil, "LEFT", 24, 0)
-
-    local function RefreshDebuffBorderColor()
-        local c = TurboPlatesDB.auras and TurboPlatesDB.auras.debuffBorderColor
-        if not c or not c.r then c = ns.defaults.auras and ns.defaults.auras.debuffBorderColor or {r=1,g=0.2,b=0.2} end
-        debuffTex:SetVertexColor(c.r, c.g, c.b)
-    end
-
-    debuffBorderSwatch:SetScript("OnClick", function()
-        local c = TurboPlatesDB.auras and TurboPlatesDB.auras.debuffBorderColor
-        if not c or not c.r then c = ns.defaults.auras and ns.defaults.auras.debuffBorderColor or {r=1,g=0.2,b=0.2} end
-        local prevR, prevG, prevB = c.r, c.g, c.b
-
-        ColorPickerFrame.func = nil
-        ColorPickerFrame.cancelFunc = nil
-        ColorPickerFrame:Hide()
-        ColorPickerFrame:SetColorRGB(prevR, prevG, prevB)
-        ColorPickerFrame.previousValues = {r = prevR, g = prevG, b = prevB}
-
-        ColorPickerFrame.func = function()
-            local r, g, b = ColorPickerFrame:GetColorRGB()
-            if not TurboPlatesDB.auras then TurboPlatesDB.auras = {} end
-            TurboPlatesDB.auras.debuffBorderColor = {r = r, g = g, b = b}
-            debuffTex:SetVertexColor(r, g, b)
-            if ns.CacheAuraSettings then ns:CacheAuraSettings() end
-            UpdateAll()
-        end
-        ColorPickerFrame.cancelFunc = function()
-            if not TurboPlatesDB.auras then TurboPlatesDB.auras = {} end
-            TurboPlatesDB.auras.debuffBorderColor = {r = prevR, g = prevG, b = prevB}
-            debuffTex:SetVertexColor(prevR, prevG, prevB)
-            if ns.CacheAuraSettings then ns:CacheAuraSettings() end
-            UpdateAll()
-        end
-        ColorPickerFrame:Show()
-    end)
-    debuffBorderSwatch:SetScript("OnShow", RefreshDebuffBorderColor)
-    RefreshDebuffBorderColor()
-
-    -- Buff border color swatch (reads/writes from TurboPlatesDB.auras.buffBorderColor)
-    local buffBorderSwatch = CreateFrame("Button", nil, p4, "BackdropTemplate")
-    buffBorderSwatch:SetSize(18, 18)
-    buffBorderSwatch:SetPoint("TOPLEFT", 150, y - 365)
-    CreateBD(buffBorderSwatch, 1)
-    local buffTex = buffBorderSwatch:CreateTexture(nil, "OVERLAY")
-    buffTex:SetPoint("TOPLEFT", 0, 0)
-    buffTex:SetPoint("BOTTOMRIGHT", 0, 0)
-    buffTex:SetTexture(bdTex)
-    buffBorderSwatch.tex = buffTex
-    buffBorderSwatch.label = CreateFS(buffBorderSwatch, 12, L.BuffBorderColor or "Buff Border", nil, "LEFT", 24, 0)
-
-    local function RefreshBuffBorderColor()
-        local c = TurboPlatesDB.auras and TurboPlatesDB.auras.buffBorderColor
-        if not c or not c.r then c = ns.defaults.auras and ns.defaults.auras.buffBorderColor or {r=0.2,g=0.8,b=0.2} end
-        buffTex:SetVertexColor(c.r, c.g, c.b)
-    end
-
-    buffBorderSwatch:SetScript("OnClick", function()
-        local c = TurboPlatesDB.auras and TurboPlatesDB.auras.buffBorderColor
-        if not c or not c.r then c = ns.defaults.auras and ns.defaults.auras.buffBorderColor or {r=0.2,g=0.8,b=0.2} end
-        local prevR, prevG, prevB = c.r, c.g, c.b
-
-        ColorPickerFrame.func = nil
-        ColorPickerFrame.cancelFunc = nil
-        ColorPickerFrame:Hide()
-        ColorPickerFrame:SetColorRGB(prevR, prevG, prevB)
-        ColorPickerFrame.previousValues = {r = prevR, g = prevG, b = prevB}
-
-        ColorPickerFrame.func = function()
-            local r, g, b = ColorPickerFrame:GetColorRGB()
-            if not TurboPlatesDB.auras then TurboPlatesDB.auras = {} end
-            TurboPlatesDB.auras.buffBorderColor = {r = r, g = g, b = b}
-            buffTex:SetVertexColor(r, g, b)
-            if ns.CacheAuraSettings then ns:CacheAuraSettings() end
-            UpdateAll()
-        end
-        ColorPickerFrame.cancelFunc = function()
-            if not TurboPlatesDB.auras then TurboPlatesDB.auras = {} end
-            TurboPlatesDB.auras.buffBorderColor = {r = prevR, g = prevG, b = prevB}
-            buffTex:SetVertexColor(prevR, prevG, prevB)
-            if ns.CacheAuraSettings then ns:CacheAuraSettings() end
-            UpdateAll()
-        end
-        ColorPickerFrame:Show()
-    end)
-    buffBorderSwatch:SetScript("OnShow", RefreshBuffBorderColor)
-    RefreshBuffBorderColor()
+    CreateAuraColorSwatch(p4, "debuffBorderColor", L.DebuffBorderColor or "Debuff Border", 20, y - 365)
+    CreateAuraColorSwatch(p4, "buffBorderColor", L.BuffBorderColor or "Buff Border", 150, y - 365)
 
     -- TAB 5: Castbar
     local p5 = guiPage[5]
@@ -3941,66 +3928,22 @@ function ns:ToggleGUI()
 
     -- Helper function for nested auras settings (color swatch)
     local function CreateAuraColorSwatch(parent, var, label, x, y, callback)
-        local swatch = CreateFrame("Button", nil, parent, "BackdropTemplate")
-        swatch:SetSize(18, 18)
-        swatch:SetPoint("TOPLEFT", x, y)
-        CreateBD(swatch, 1)
-
-        local tex = swatch:CreateTexture(nil, "OVERLAY")
-        tex:SetPoint("TOPLEFT", 0, 0)
-        tex:SetPoint("BOTTOMRIGHT", 0, 0)
-        tex:SetTexture(bdTex)
-        swatch.tex = tex
-
-        if label then
-            swatch.label = CreateFS(swatch, 12, label, nil, "LEFT", 24, 0)
-        end
-
-        local function GetVal()
-            return TurboPlatesDB.auras and TurboPlatesDB.auras[var]
-        end
-        local function SetVal(c)
-            if not TurboPlatesDB.auras then TurboPlatesDB.auras = {} end
-            TurboPlatesDB.auras[var] = c
-        end
-
-        local function RefreshColor()
-            local c = GetVal()
-            if not c or not c.r then c = ns.defaults.auras and ns.defaults.auras[var] or {r=1,g=1,b=1} end
-            tex:SetVertexColor(c.r, c.g, c.b)
-        end
-
-        swatch:SetScript("OnClick", function()
-            local c = GetVal()
-            if not c or not c.r then c = ns.defaults.auras and ns.defaults.auras[var] or {r=1,g=1,b=1} end
-            local prevR, prevG, prevB = c.r, c.g, c.b
-
-            ColorPickerFrame.func = nil
-            ColorPickerFrame.cancelFunc = nil
-            ColorPickerFrame:Hide()
-            ColorPickerFrame:SetColorRGB(prevR, prevG, prevB)
-            ColorPickerFrame.previousValues = {r = prevR, g = prevG, b = prevB}
-
-            ColorPickerFrame.func = function()
-                local r, g, b = ColorPickerFrame:GetColorRGB()
-                SetVal({r = r, g = g, b = b})
-                tex:SetVertexColor(r, g, b)
+        return CreateColorSwatchGeneric(parent, label, x, y,
+            function()
+                local c = TurboPlatesDB.auras and TurboPlatesDB.auras[var]
+                if not c or not c.r then c = ns.defaults.auras and ns.defaults.auras[var] or {r=1,g=1,b=1} end
+                return c
+            end,
+            function(c)
+                if not TurboPlatesDB.auras then TurboPlatesDB.auras = {} end
+                TurboPlatesDB.auras[var] = c
+            end,
+            function()
                 if ns.CacheAuraSettings then ns:CacheAuraSettings() end
                 UpdateAll()
                 if callback then callback() end
             end
-            ColorPickerFrame.cancelFunc = function()
-                SetVal({r = prevR, g = prevG, b = prevB})
-                tex:SetVertexColor(prevR, prevG, prevB)
-                if ns.CacheAuraSettings then ns:CacheAuraSettings() end
-                UpdateAll()
-                if callback then callback() end
-            end
-            ColorPickerFrame:Show()
-        end)
-        swatch:SetScript("OnShow", RefreshColor)
-        RefreshColor()
-        return swatch
+        )
     end
 
     -- Anchor options for debuff display
@@ -4554,57 +4497,16 @@ function ns:ToggleGUI()
 
     -- Row 6: Health Bar color swatch - Threat Coloring checkbox
     y = y - 50
-    do
-        local swatch = CreateFrame("Button", nil, p8, "BackdropTemplate")
-        swatch:SetSize(18, 18)
-        swatch:SetPoint("TOPLEFT", 20, y)
-        CreateBD(swatch, 1)
-
-        local tex = swatch:CreateTexture(nil, "OVERLAY")
-        tex:SetPoint("TOPLEFT", 0, 0)
-        tex:SetPoint("BOTTOMRIGHT", 0, 0)
-        tex:SetTexture(bdTex)
-        swatch.tex = tex
-
-        swatch.label = CreateFS(swatch, 12, L.PersonalBarHealthColor or "Health Bar Color", nil, "LEFT", 24, 0)
-
-        local function RefreshColor()
+    CreateColorSwatchGeneric(p8, L.PersonalBarHealthColor or "Health Bar Color", 20, y,
+        function()
             local personal = EnsurePersonalDB()
             local c = personal.healthColor
             if not c or not c.r then c = ns.defaults.personal.healthColor end
-            tex:SetVertexColor(c.r, c.g, c.b)
-        end
-
-        swatch:SetScript("OnClick", function()
-            local personal = EnsurePersonalDB()
-            local c = personal.healthColor
-            if not c or not c.r then c = ns.defaults.personal.healthColor end
-            local prevR, prevG, prevB = c.r, c.g, c.b
-
-            ColorPickerFrame.func = nil
-            ColorPickerFrame.cancelFunc = nil
-            ColorPickerFrame:Hide()
-            ColorPickerFrame:SetColorRGB(prevR, prevG, prevB)
-            ColorPickerFrame.previousValues = {r = prevR, g = prevG, b = prevB}
-
-            ColorPickerFrame.func = function()
-                local r, g, b = ColorPickerFrame:GetColorRGB()
-                local personal = EnsurePersonalDB()
-                personal.healthColor = {r = r, g = g, b = b}
-                tex:SetVertexColor(r, g, b)
-                UpdateAll()
-            end
-            ColorPickerFrame.cancelFunc = function()
-                local personal = EnsurePersonalDB()
-                personal.healthColor = {r = prevR, g = prevG, b = prevB}
-                tex:SetVertexColor(prevR, prevG, prevB)
-                UpdateAll()
-            end
-            ColorPickerFrame:Show()
-        end)
-        swatch:SetScript("OnShow", RefreshColor)
-        RefreshColor()
-    end
+            return c
+        end,
+        function(c) EnsurePersonalDB().healthColor = c end,
+        UpdateAll
+    )
     CreatePersonalCheckBox(p8, "useClassColor", L.PersonalBarUseClassColor or "Color by Class", 260, y)
 
     -- Row 7: Show Buffs checkbox - Show Debuffs checkbox
@@ -5676,48 +5578,14 @@ function ns:ToggleGUI()
         end
 
         local function CreateRuleSwatch(parentFrame, getColor, setColor)
-            local swatch = CreateFrame("Button", nil, parentFrame, "BackdropTemplate")
-            swatch:SetSize(18, 18)
-            CreateBD(swatch, 1)
-
-            local tex = swatch:CreateTexture(nil, "OVERLAY")
-            tex:SetAllPoints()
-            tex:SetTexture(bdTex)
-            swatch.tex = tex
-
-            local function RefreshColor()
-                local c = getColor()
-                if not c or not c.r then c = { r = 1, g = 1, b = 1 } end
-                tex:SetVertexColor(c.r, c.g, c.b)
-            end
-
-            swatch:SetScript("OnClick", function()
-                local c = getColor()
-                if not c or not c.r then c = { r = 1, g = 1, b = 1 } end
-                local prevR, prevG, prevB = c.r, c.g, c.b
-
-                ColorPickerFrame.func = nil
-                ColorPickerFrame.cancelFunc = nil
-                ColorPickerFrame:Hide()
-                ColorPickerFrame:SetColorRGB(prevR, prevG, prevB)
-                ColorPickerFrame.previousValues = { r = prevR, g = prevG, b = prevB }
-
-                ColorPickerFrame.func = function()
-                    local r, g, b = ColorPickerFrame:GetColorRGB()
-                    setColor({ r = r, g = g, b = b })
-                    tex:SetVertexColor(r, g, b)
-                    RefreshRuleSettings()
-                end
-                ColorPickerFrame.cancelFunc = function()
-                    setColor({ r = prevR, g = prevG, b = prevB })
-                    tex:SetVertexColor(prevR, prevG, prevB)
-                    RefreshRuleSettings()
-                end
-                ColorPickerFrame:Show()
-            end)
-            swatch:SetScript("OnShow", RefreshColor)
-            RefreshColor()
-            return swatch
+            return CreateColorSwatchGeneric(parentFrame, nil, nil, nil,
+                function()
+                    local c = getColor()
+                    return (c and c.r) and c or {r=1, g=1, b=1}
+                end,
+                setColor,
+                RefreshRuleSettings
+            )
         end
 
         local function AddSpellIDPlaceholder(input)
